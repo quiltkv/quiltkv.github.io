@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QuiltKV: Learning to Evict and Restore for Query-Agnostic KV Cache Compression</title>
+<meta name="description" content="QuiltKV compresses the KV cache of a long document once, before any question arrives, and answers every later question from 5% of its pairs.">
+<meta name="robots" content="noindex">
+<link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/ibm-plex-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/ibm-plex-sans-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body id="top">
+<div class="bar"><div class="wrap"><a class="brand" href="#top"><img src="img/icon.svg" alt="" width="26" height="26">QuiltKV</a>
+<nav class="toc" aria-label="Sections"><a href="#video">Video</a><a href="#architecture">Architecture</a><a href="#results">Results</a><a href="#serving">Serving</a><a href="#inside">Inside a cache</a><a href="#limits">Limitations</a><a href="#bibtex">BibTeX</a></nav></div></div>
+
+<header class="hero"><div class="wrap">
+<h1><span class="name">QuiltKV</span><span class="full">Learning to Evict and Restore for Query-Agnostic KV Cache Compression</span></h1>
+<p class="who">Anonymous authors</p>
+<p class="claim">QuiltKV compresses the KV cache of a long document once, before any question arrives. With <b>5% of the pairs</b> left, Qwen3-8B scores <b class="ours">90.98</b> on <span class="nb">RULER-4K</span>, against 96.42 with the full cache and 78.67 for RestoreKV+ at the same size.</p>
+<div class="links"><a class="main" href="#video">Watch the video</a><a href="#architecture">Architecture</a><span class="todo" title="Placeholder">Paper: link to be added</span><span class="todo" title="Placeholder">Code: repository to be uploaded</span></div>
+<figure class="card" id="live" tabindex="0" role="group" aria-label="Overview of QuiltKV in four steps. Use the left and right arrow keys.">
+<div class="stage"><canvas id="a-infer" role="img" aria-label="Prefill writes one KV pair per token. Two probes and the Selector score every pair, and the pairs above one threshold stay. Restore tokens write new pairs from the evicted ones. Qwen3-8B answers from kept and restore pairs."></canvas></div>
+<ol class="tabs"><li><button type="button" class="t1"><i>1</i>Prefill</button></li><li><button type="button" class="t2"><i>2</i>Score</button></li><li><button type="button" class="t3"><i>3</i>Restore</button></li><li><button type="button" class="t4"><i>4</i>Answer</button></li></ol>
+<div class="under"><p id="a-text" aria-live="polite"></p><button type="button" class="btn" id="a-play">Replay</button></div>
+</figure>
+<p class="note center">The example text and the bar heights are illustrative. R1 to R5 are regions of the document, and only a few of the 16 restore tokens are drawn.</p>
+</div></header>
+
+<main>
+<section id="video"><div class="wrap">
+<h2>Overview video</h2>
+<div class="film"><video id="film" controls playsinline preload="none" poster="video/poster.jpg"><source src="video/overview.mp4" type="video/mp4"><track kind="captions" src="video/captions.vtt" srclang="en" label="English" default></video></div>
+<div class="filmnote"><p class="note">The narration uses a synthetic voice. Every number and answer in the video comes from the paper or from the recorded run shown further down.</p>
+<details class="nums"><summary>Read the transcript</summary><div id="transcript"></div></details></div>
+</div></section>
+
+<section id="abstract"><div class="wrap"><div class="col">
+<h2>Abstract</h2>
+<p>A long-context application often compresses the key-value (KV) cache of a document once, before any question arrives, and answers every later question from that cache. Recent audits report that compressed caches start to hallucinate near 90% compression. The eviction methods they audit keep pairs by a hand-written score or by the attention of the current question. QuiltKV learns once per model how to split the budget across attention heads and how to weigh two question-free attention probes, and it learns what to write in place of the evicted pairs. A bias on the attention logits passes a gradient through the hard selection to every pair, kept or evicted, so generated questions about other contexts train the compressor on the answers of the full-cache model. Compression itself needs only the context. With Qwen3-8B at 5% kept (20×), the compressed cache loses the full-cache answer on 4.15% of the RULER-4K test rows, against 15.23% for RestoreKV+, the restore-token method it builds on. Like the other caches compressed without the question, it keeps its accuracy on later questions about the same context, and at 3% kept (33×) its RULER-4K score is 8.95 points above that of the best method Attic-KV reports, which generates questions about each context.</p>
+</div></div></section>
+
+<section id="architecture" class="tint"><div class="wrap">
+<div class="split top"><div><h2>Architecture</h2>
+<p class="lead">QuiltKV adds two small trained parts to a frozen Qwen3-8B. The Selector decides which KV pairs of a document stay. The restore tokens write a few new pairs from the full cache before the rest is deleted.</p>
+<p>Both parts are trained once per model. Compressing a new document then needs neither a question nor further training.</p></div>
+<div class="card parts"><table><thead><tr><th>Part</th><th>Job</th><th>Parameters</th></tr></thead><tbody>
+<tr><td><i class="dot frozen"></i>Qwen3-8B</td><td>writes the cache, runs the probes, answers</td><td>frozen</td></tr>
+<tr><td><i class="dot none"></i>Two probes</td><td>measure attention without a question</td><td>none</td></tr>
+<tr><td><i class="dot sel"></i>Selector</td><td>scores every pair</td><td><b>1,440</b> trained</td></tr>
+<tr><td><i class="dot res"></i>Restore tokens and LoRA</td><td>write 16 new pairs in every head</td><td><b>21.9M</b> trained</td></tr>
+</tbody></table></div></div>
+
+<div class="split block"><div class="say">
+<h3 class="step s2"><i>2</i>Score</h3>
+<p>Nobody has asked a question yet, so QuiltKV runs the model twice more to see which pairs it uses.</p>
+<p>The reconstruction probe feeds the document again behind a repeat prompt and measures <em class="s">s</em>, the attention a pair receives while the model copies the text. The answer-onset probe places the start of an assistant turn right after the document. It measures <em class="o">o</em>, the attention a pair receives where an answer would start.</p>
+<div class="eq"><img src="img/eq-score.svg" alt="f equals the logarithm of s plus lambda times o, plus alpha times u, plus beta, plus xi of B times beta prime"></div>
+<p>The Selector turns both values into one keep score <em>f</em>. It has five learned numbers per head. They weigh the two probes against each other, add how surprising the token is (<em>u</em>), and shift the whole head up or down for the kept fraction <em>B</em>.</p>
+</div>
+<figure class="card"><canvas id="a-scores" role="img" aria-label="Keep scores of one sentence in five heads against one threshold"></canvas>
+<figcaption>Keep scores of one sentence in five of the 288 heads, recorded from Qwen3-8B at 5% kept. Dark bars pass the threshold and stay. We picked the first four heads because they keep part of the code. The fifth is the median head by share of kept pairs.</figcaption></figure></div>
+
+<div class="block"><div class="xbar spread"><h3 class="step s2"><i>2</i>One threshold for all heads</h3><div class="seg" role="group" aria-label="Kept fraction" id="h-kept"><button type="button" aria-pressed="false" data-k="0.875">12.5% kept</button><button type="button" aria-pressed="true" data-k="0.95">5% kept</button><button type="button" aria-pressed="false" data-k="0.97">3% kept</button></div></div>
+<p class="wide">All pairs of all 288 heads compete for the same places, so no head has a fixed quota. Training decides how much each head may keep, and the split changes with the budget. The first four tokens always stay, because models use them as attention sinks.</p>
+<figure class="card" id="h-box"><canvas id="heads" role="img" aria-label="Share of its pairs that each of the 288 heads keeps"></canvas><figcaption id="h-cap"></figcaption></figure></div>
+
+<div class="split block"><div class="say">
+<h3 class="step s3"><i>3</i>Restore</h3>
+<p>Sixteen learned tokens are appended to the document. They pass through the model once, over the full cache and with a LoRA adapter on, before anything is deleted. The keys and values they produce are the restore pairs.</p>
+<p>The document is cut into seven regions of equal length. Two local tokens cover each region, so each of them has a few hundred evicted tokens to summarize. The last two tokens are global.</p>
+<p>Restore pairs that share the budget with kept pairs come from RestoreKV. The regions are new in QuiltKV.</p>
+<p class="reads" id="a-row" aria-live="polite"></p>
+</div>
+<figure class="card"><canvas id="a-mask" tabindex="0" role="img" aria-label="Which pairs each of the 16 restore tokens attends to"></canvas>
+<figcaption>One row per restore token, one column per pair, drawn for a short document of 56 tokens. Filled cells are the pairs the token attends to, and dark ones are kept pairs. Move over a row, or use the arrow keys.</figcaption></figure></div>
+
+<div class="split block"><div class="say">
+<h3 class="step s4"><i>4</i>Answer</h3>
+<p>The adapter is switched off, and the restore pairs are appended to the kept ones. Kept and restore pairs together fill the budget, so QuiltKV uses the same number of pairs as an eviction method at the same kept fraction.</p>
+<div class="eq"><img src="img/eq-cache.svg" alt="The compressed cache is the union of kept pairs and restore pairs, with B T pairs per head on average"></div>
+<p>The unchanged model answers the first question from this cache, and every later one.</p>
+</div>
+<figure class="card"><canvas id="a-cells" role="img" aria-label="The 1,521 pairs of one head, of which 60 stay, and 16 restore pairs"></canvas>
+<figcaption>One recorded head at 5% kept. Each cell is the KV pair of one token of the logbook shown further down, in reading order. This head keeps <b id="a-n"></b> of its 1,521 pairs, and 16 restore pairs are added.</figcaption></figure></div>
+
+<div class="block"><h3 class="step s5"><i></i>Training</h3>
+<figure class="card"><canvas id="a-train" role="img" aria-label="The student answers from the compressed cache and the teacher from the full cache. The KL loss trains the Selector and the restore tokens."></canvas></figure>
+<div class="three"><div><h4>Teacher and student</h4><p>The teacher is Qwen3-8B with the full cache and the student is the same model with the compressed cache. A symmetric KL loss pulls the answers of the student to those of the teacher.</p></div>
+<div><h4>Gradient for evicted pairs</h4><p>A deleted pair gives no gradient. During training every pair stays in the cache, and an evicted one enters attention with its weight scaled by 10<sup>&minus;6</sup>. The loss can then report that an answer needed it.</p></div>
+<div><h4>Data</h4><p>2,700 contexts from LongAlpaca, PG-19 and FLAN, and 1,200 with a generic answer instruction. The base model writes five questions per long context. No RULER or LongBench data is used. One run takes 16,000 steps.</p></div></div>
+</div>
+</div></section>
+
+<section id="results"><div class="wrap">
+<h2>Results</h2>
+<p class="lead">Compressed caches lose accuracy as they shrink. QuiltKV loses less of it than RestoreKV+ and KVzip+ at every size tested. It answers later questions from the same cache almost as often as the first one, 92.6% against 94.4%.</p>
+<div class="pair">
+<figure class="card chart" id="c-curve"><h3>Score as the cache shrinks</h3><p class="sub">RULER-4K average, %, higher is better</p><figcaption>Qwen3-8B on the same 650 RULER-4K test rows for all methods. The squares under the axis show the part of the cache that stays.</figcaption></figure>
+<figure class="card chart" id="c-reuse"><h3>Four questions on one compressed cache</h3><p class="sub">Answers that contain the right value, %, higher is better</p><figcaption>Qwen3-8B on 90 RULER-16K contexts, four questions about different keys. SnapKV and AdaKV-SnapKV read the first question while they compress. The other methods never see one.</figcaption></figure>
+</div>
+
+<div class="xbar spread gap"><h3>Which tasks survive compression</h3><div class="seg" role="group" aria-label="Kept fraction" id="r-kept"><button type="button" aria-pressed="true" data-k="5">5% kept</button><button type="button" aria-pressed="false" data-k="3">3% kept</button></div></div>
+<figure class="card"><div class="scroll" id="r-table"></div>
+<figcaption>RULER-4K scores per task with Qwen3-8B, %, higher is better, darker is higher. S1 to S3 ask for one value, MK1 to MK3 for one value among similar keys, MV and MQ for several, VT traces variables, CWE and FWE count words, QA1 and QA2 answer questions over paragraphs. The QuiltKV row is our run on the 650 test rows. All other rows are quoted from Attic-KV, so the averages of the full cache, KVzip+ and RestoreKV+ differ slightly from our own runs in the first chart.</figcaption></figure>
+
+<div class="pair gap">
+<figure class="card chart"><h3>Answers lost by compression</h3><p class="sub">Questions the full cache gets right and the compressed one does not, %, lower is better</p><div id="r-lost"></div><figcaption id="r-lost-c"></figcaption></figure>
+<figure class="card chart"><h3>Time to a compressed cache</h3><p class="sub">Seconds from the start of prefill, 11.8K tokens, lower is better</p><div id="r-cost"></div><figcaption>Qwen3-8B on one A100 80GB at 5% kept, mean over 20 LongBench HotpotQA contexts. * KVgrad was measured in an earlier session on the same GPU type, where prefill alone took 1.16 s.</figcaption></figure>
+</div>
+
+<h3 class="gap">Longer contexts, other benchmarks and a second model</h3>
+<div class="card scroll" id="r-beyond"></div>
+<p class="note">Average scores, higher is better, with the kept fraction in the column heads. Rows marked † are quoted from Attic-KV. On LongBench the difference between QuiltKV and RestoreKV+ + Attic is within the 95% interval, from 2.1 points below to 4.7 points above.</p>
+</div></section>
+
+<section id="serving" class="tint"><div class="wrap">
+<h2>Serving</h2>
+<p class="lead">The memory that holds 24 full caches holds 384 caches at 5% kept.</p>
+<figure>
+<div class="board">
+<div class="board-top"><div class="fact"><strong id="q-docs">384</strong>documents in one batch</div><div class="fact"><strong id="q-gb">0.13 GB</strong>per document</div><div class="fact"><strong id="q-tps">4,840</strong>output tokens per second</div>
+<div class="controls"><div class="seg" role="group" aria-label="Cache shown"><button type="button" id="q-full" aria-pressed="false">Full cache</button><button type="button" id="q-ours" aria-pressed="true">5% kept</button></div><button type="button" class="btn" id="q-play">Play</button></div></div>
+<div class="quilt-box chart"><canvas id="quilt" role="img" aria-label="24 full caches and 384 caches at 5% kept fill the same area"></canvas></div>
+</div>
+<figcaption>A gray square is the full cache of one document of 15.7K tokens and a patch is that cache at 5% kept, both drawn to the same memory scale. Measured with Qwen3-8B on one A100 80GB, 8 RULER-16K contexts repeated to fill the batch, each batch the fastest one that fits. Any method at 5% kept fits as many, and the charts above show how much each one still answers. Patch colors carry no meaning.</figcaption>
+</figure>
+<div class="card scroll" id="r-systems"></div>
+<p class="note">Qwen3-8B on one A100 80GB, 8 RULER-16K contexts of 15.7K tokens on average, repeated to fill each batch. The last two rows use a second kernel, one of them with pairs stored in 4 bits, and compare only with each other. Throughput is the largest over the batch sizes tried. Scores repeat RULER-4K at the same kept fraction.</p>
+</div></section>
+
+<section id="inside"><div class="wrap">
+<h2>Inside a compressed cache</h2>
+<p class="lead">The document is a fictional harbor logbook written for this page, so the model has not read it before. Each method compressed it once and then answered the same nine questions, which were fixed before the first run.</p>
+<p>An answer is right when it contains every value we wrote down for that question. All answers are shown, wrong ones included.</p>
+<div class="xbar"><div class="seg" role="group" aria-label="Method" id="x-method"></div><div class="seg" role="group" aria-label="Part of the cache kept" id="x-kept"></div><button type="button" class="btn" id="x-play">Play</button><span class="fact" id="x-fact"></span></div>
+<figure class="card">
+<div class="chart"><canvas id="x-strip" role="img" aria-label="Kept KV pairs of every head and token"></canvas></div>
+<div class="strip-axis"><span>start of the logbook</span><span>end of the logbook, then restore pairs</span></div>
+<figcaption>One row per head (288, layer 1 at the top), one column per token, and a colored point for each pair that stays. Colors name seven equal regions of the logbook. Restore pairs are drawn wider than scale. Recorded from Qwen3-8B.</figcaption>
+</figure>
+<div class="xgrid">
+<div class="card"><h3>The logbook</h3><p class="fact" id="x-tint"></p><div class="doc" id="x-doc" tabindex="0" aria-label="Logbook text"></div></div>
+<div class="card"><h3>Nine questions</h3><p class="fact" id="x-score"></p><div class="qs" id="x-qs"></div><div class="ans" id="x-ans" aria-live="polite"></div></div>
+</div>
+</div></section>
+
+<section id="limits" class="tint"><div class="wrap"><div class="col">
+<h2>Limitations</h2>
+<p>Counting words over a whole document is the weakest task. On CWE, QuiltKV scores 66.0 at 5% kept and 38.8 at 3% kept, against 99.2 for the full cache.</p>
+<p>A compressed cache rarely notices that a fact is missing. Asked for a key that the document never mentions, the full cache says so on 76.7% of 150 contexts. QuiltKV at 5% kept never does and names another value. Keep more pairs, or check the full document, when a missing fact matters.</p>
+<p>The evidence rests on Qwen3-8B with one training run and one comparison with Llama-3.1-8B-Instruct. The tests with several questions follow our own protocols and SCBench contexts shortened to 16K tokens.</p>
+</div></div></section>
+
+<section id="bibtex"><div class="wrap"><div class="col">
+<div class="bibhead"><h2>BibTeX</h2><button type="button" class="btn" id="copy">Copy</button></div>
+<pre class="bib" id="bib" tabindex="0">@misc{quiltkv,
+  title  = {{QuiltKV}: Learning to Evict and Restore for
+            Query-Agnostic {KV} Cache Compression},
+  author = {Anonymous},
+  note   = {Under review}
+}</pre>
+</div></div></section>
+</main>
+<footer><div class="wrap">Plain HTML, CSS and JavaScript, with no trackers and no requests to other sites. Set in IBM Plex, under the SIL Open Font License.</div></footer>
+<script src="data/page.js"></script>
+<script src="data/demo.js"></script>
+<script src="data/transcript.js"></script>
+<script src="js/quilt.js"></script>
+<script src="js/xray.js"></script>
+<script src="js/arch.js"></script>
+<script src="js/charts.js"></script>
+<script src="js/main.js"></script>
+</body>
+</html>
